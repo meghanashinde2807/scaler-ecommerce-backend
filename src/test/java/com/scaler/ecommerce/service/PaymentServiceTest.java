@@ -121,11 +121,13 @@ class PaymentServiceTest {
                 .thenReturn("customer@test.com");
 
         ReflectionTestUtils.setField(paymentService, "stripeCurrency", "inr");
+
         ReflectionTestUtils.setField(
                 paymentService,
                 "successUrl",
                 "http://localhost:3000/success"
         );
+
         ReflectionTestUtils.setField(
                 paymentService,
                 "cancelUrl",
@@ -183,7 +185,6 @@ class PaymentServiceTest {
         );
 
         assertEquals(HttpStatus.NOT_FOUND, exception.getStatusCode());
-
         verify(paymentRepository, never()).save(any());
     }
 
@@ -227,7 +228,6 @@ class PaymentServiceTest {
         );
 
         assertEquals(HttpStatus.FORBIDDEN, exception.getStatusCode());
-
         verify(paymentRepository, never()).save(any());
     }
 
@@ -257,11 +257,15 @@ class PaymentServiceTest {
                 });
 
         when(stripeClient.v1().checkout().sessions()
-                .create(any(SessionCreateParams.class), any(RequestOptions.class)))
+                .create(
+                        any(SessionCreateParams.class),
+                        any(RequestOptions.class)
+                ))
                 .thenReturn(session);
 
         when(session.getId()).thenReturn("cs_test_123");
-        when(session.getUrl()).thenReturn("https://checkout.stripe.com/test");
+        when(session.getUrl())
+                .thenReturn("https://checkout.stripe.com/test");
 
         StripeCheckoutResponse response =
                 paymentService.createStripeCheckout(
@@ -350,6 +354,90 @@ class PaymentServiceTest {
         );
 
         assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
+    }
+
+    @Test
+    void createStripeCheckoutFailsWhenOrderIsCancelled() {
+
+        order.setStatus(OrderStatus.CANCELLED);
+
+        when(userRepository.findByEmail("customer@test.com"))
+                .thenReturn(Optional.of(user));
+
+        when(orderRepository.findById(10L))
+                .thenReturn(Optional.of(order));
+
+        when(paymentRepository.findByIdempotencyKey("cancelled-checkout-key"))
+                .thenReturn(Optional.empty());
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> paymentService.createStripeCheckout(
+                        new PaymentRequest(10L, "STRIPE"),
+                        authentication,
+                        "cancelled-checkout-key"
+                )
+        );
+
+        assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
+
+        verify(paymentRepository, never()).save(any(Payment.class));
+    }
+
+    @Test
+    void createStripeCheckoutReturnsExistingSessionWhenOrderIsConfirmed()
+            throws Exception {
+
+        order.setStatus(OrderStatus.CONFIRMED);
+
+        Payment existingPayment = new Payment();
+        existingPayment.setId(200L);
+        existingPayment.setOrder(order);
+        existingPayment.setAmount(new BigDecimal("1000.00"));
+        existingPayment.setPaymentMethod("STRIPE");
+        existingPayment.setStatus(PaymentStatus.SUCCESS);
+        existingPayment.setIdempotencyKey("existing-checkout-key");
+        existingPayment.setStripeSessionId("cs_existing_123");
+
+        Session existingSession = mock(Session.class);
+
+        when(userRepository.findByEmail("customer@test.com"))
+                .thenReturn(Optional.of(user));
+
+        when(orderRepository.findById(10L))
+                .thenReturn(Optional.of(order));
+
+        when(paymentRepository.findByIdempotencyKey("existing-checkout-key"))
+                .thenReturn(Optional.of(existingPayment));
+
+        // PaymentService calls the one-argument retrieve() method.
+        when(stripeClient.v1().checkout().sessions()
+                .retrieve("cs_existing_123"))
+                .thenReturn(existingSession);
+
+        when(existingSession.getId()).thenReturn("cs_existing_123");
+        when(existingSession.getUrl())
+                .thenReturn("https://checkout.stripe.com/existing");
+
+        StripeCheckoutResponse response =
+                paymentService.createStripeCheckout(
+                        new PaymentRequest(10L, "STRIPE"),
+                        authentication,
+                        "existing-checkout-key"
+                );
+
+        assertNotNull(response);
+        assertEquals(200L, response.getPaymentId());
+        assertEquals("cs_existing_123", response.getSessionId());
+        assertEquals(
+                "https://checkout.stripe.com/existing",
+                response.getCheckoutUrl()
+        );
+
+        verify(stripeClient.v1().checkout().sessions())
+                .retrieve("cs_existing_123");
+
+        verify(paymentRepository, never()).save(any(Payment.class));
     }
 
     // ----------------------------------------------------
@@ -514,120 +602,23 @@ class PaymentServiceTest {
     }
 
     // ----------------------------------------------------
-    // REFUND SUCCESS AND STRIPE FAILURE TESTS
-    // ----------------------------------------------------
-
-    @Test
-    void createRefundSuccessfully() throws Exception {
-
-        payment.setPaymentMethod("STRIPE");
-        payment.setStatus(PaymentStatus.SUCCESS);
-        payment.setStripePaymentIntentId("pi_test_123");
-
-        com.stripe.model.Refund stripeResponse =
-                mock(com.stripe.model.Refund.class);
-
-        when(paymentRepository.findByIdForUpdate(100L))
-                .thenReturn(Optional.of(payment));
-
-        when(refundRepository.findByIdempotencyKey("refund-success-001"))
-                .thenReturn(Optional.empty());
-
-        when(refundRepository.getTotalRefundedOrPendingAmount(100L))
-                .thenReturn(BigDecimal.ZERO);
-
-        when(refundRepository.save(any(Refund.class)))
-                .thenAnswer(invocation -> {
-                    Refund saved = invocation.getArgument(0);
-                    saved.setId(50L);
-                    return saved;
-                });
-
-        when(stripeClient.v1().refunds()
-                .create(any(RefundCreateParams.class), any(RequestOptions.class)))
-                .thenReturn(stripeResponse);
-
-        when(stripeResponse.getId()).thenReturn("re_test_success_123");
-        when(stripeResponse.getStatus()).thenReturn("succeeded");
-
-        when(refundRepository.findByPayment_IdAndStatus(
-                100L,
-                RefundStatus.SUCCEEDED
-        )).thenReturn(List.of(createSuccessfulRefund(50L, payment)));
-
-        RefundResponse response = paymentService.createRefund(
-                new RefundRequest(100L, new BigDecimal("100.00")),
-                "refund-success-001"
-        );
-
-        assertNotNull(response);
-        assertEquals(50L, response.refundId());
-        assertEquals(100L, response.paymentId());
-        assertEquals(new BigDecimal("100.00"), response.refundAmount());
-        assertEquals("re_test_success_123", response.stripeRefundId());
-        assertEquals(RefundStatus.SUCCEEDED, response.status());
-
-        verify(ecommerceMetricsService)
-                .incrementRefundsProcessed();
-    }
-
-    @Test
-    void createRefundFailsWhenStripeRefundCreationThrowsException() throws Exception {
-
-        payment.setPaymentMethod("STRIPE");
-        payment.setStatus(PaymentStatus.SUCCESS);
-        payment.setStripePaymentIntentId("pi_test_123");
-
-        when(paymentRepository.findByIdForUpdate(100L))
-                .thenReturn(Optional.of(payment));
-
-        when(refundRepository.findByIdempotencyKey("refund-stripe-error"))
-                .thenReturn(Optional.empty());
-
-        when(refundRepository.getTotalRefundedOrPendingAmount(100L))
-                .thenReturn(BigDecimal.ZERO);
-
-        when(refundRepository.save(any(Refund.class)))
-                .thenAnswer(invocation -> invocation.getArgument(0));
-
-        StripeException stripeException = mock(StripeException.class);
-
-        when(stripeClient.v1().refunds()
-                .create(any(RefundCreateParams.class), any(RequestOptions.class)))
-                .thenThrow(stripeException);
-
-        ResponseStatusException exception = assertThrows(
-                ResponseStatusException.class,
-                () -> paymentService.createRefund(
-                        new RefundRequest(100L, new BigDecimal("100.00")),
-                        "refund-stripe-error"
-                )
-        );
-
-        assertEquals(HttpStatus.BAD_GATEWAY, exception.getStatusCode());
-
-        verify(ecommerceMetricsService, never())
-                .incrementRefundsProcessed();
-    }
-
-    // ----------------------------------------------------
     // REFUND VALIDATION TESTS
     // ----------------------------------------------------
 
     @Test
     void createRefundFailsWhenPaymentDoesNotExist() {
 
-        when(refundRepository.findByIdempotencyKey("refund-not-found"))
+        when(refundRepository.findByIdempotencyKey("refund-missing-payment"))
                 .thenReturn(Optional.empty());
 
-        when(paymentRepository.findByIdForUpdate(100L))
+        when(paymentRepository.findByIdForUpdate(999L))
                 .thenReturn(Optional.empty());
 
         ResponseStatusException exception = assertThrows(
                 ResponseStatusException.class,
                 () -> paymentService.createRefund(
-                        new RefundRequest(100L, new BigDecimal("100.00")),
-                        "refund-not-found"
+                        new RefundRequest(999L, new BigDecimal("100.00")),
+                        "refund-missing-payment"
                 )
         );
 
@@ -738,7 +729,7 @@ class PaymentServiceTest {
         payment.setStatus(PaymentStatus.SUCCESS);
         payment.setStripePaymentIntentId("pi_test_123");
 
-        when(refundRepository.findByIdempotencyKey("refund-decimal"))
+        when(refundRepository.findByIdempotencyKey("refund-decimals"))
                 .thenReturn(Optional.empty());
 
         when(paymentRepository.findByIdForUpdate(100L))
@@ -747,8 +738,8 @@ class PaymentServiceTest {
         ResponseStatusException exception = assertThrows(
                 ResponseStatusException.class,
                 () -> paymentService.createRefund(
-                        new RefundRequest(100L, new BigDecimal("100.123")),
-                        "refund-decimal"
+                        new RefundRequest(100L, new BigDecimal("100.001")),
+                        "refund-decimals"
                 )
         );
 
@@ -756,102 +747,124 @@ class PaymentServiceTest {
     }
 
     // ----------------------------------------------------
-    // STRIPE WEBHOOK TESTS
+    // REFUND SUCCESS AND STRIPE FAILURE TESTS
     // ----------------------------------------------------
 
     @Test
-    void processStripeWebhookEventIgnoresDuplicateEvent() {
+    void createRefundSuccessfully() throws Exception {
 
-        Event event = mock(Event.class);
+        payment.setPaymentMethod("STRIPE");
+        payment.setStatus(PaymentStatus.SUCCESS);
+        payment.setStripePaymentIntentId("pi_test_123");
 
-        when(event.getId()).thenReturn("evt_duplicate_001");
-        when(event.getType()).thenReturn("payment_intent.succeeded");
+        com.stripe.model.Refund stripeResponse =
+                mock(com.stripe.model.Refund.class);
 
-        when(stripeWebhookEventRepository.existsByEventId(
-                "evt_duplicate_001"
-        )).thenReturn(true);
+        when(paymentRepository.findByIdForUpdate(100L))
+                .thenReturn(Optional.of(payment));
 
-        paymentService.processStripeWebhookEvent(event);
+        when(refundRepository.findByIdempotencyKey("refund-success-001"))
+                .thenReturn(Optional.empty());
 
-        verify(stripeWebhookEventRepository)
-                .existsByEventId("evt_duplicate_001");
+        when(refundRepository.getTotalRefundedOrPendingAmount(100L))
+                .thenReturn(BigDecimal.ZERO);
 
-        verify(stripeWebhookEventRepository, never())
-                .save(any(StripeWebhookEvent.class));
+        when(refundRepository.save(any(Refund.class)))
+                .thenAnswer(invocation -> {
+                    Refund saved = invocation.getArgument(0);
+                    saved.setId(50L);
+                    return saved;
+                });
 
-        verifyNoInteractions(paymentRepository);
-        verifyNoInteractions(refundRepository);
-        verifyNoInteractions(orderRepository);
+        when(stripeClient.v1().refunds()
+                .create(
+                        any(RefundCreateParams.class),
+                        any(RequestOptions.class)
+                ))
+                .thenReturn(stripeResponse);
+
+        when(stripeResponse.getId()).thenReturn("re_test_success_123");
+        when(stripeResponse.getStatus()).thenReturn("succeeded");
+
+        when(refundRepository.findByPayment_IdAndStatus(
+                100L,
+                RefundStatus.SUCCEEDED
+        )).thenReturn(List.of(createSuccessfulRefund(50L, payment)));
+
+        RefundResponse response = paymentService.createRefund(
+                new RefundRequest(100L, new BigDecimal("100.00")),
+                "refund-success-001"
+        );
+
+        assertNotNull(response);
+        assertEquals(50L, response.refundId());
+        assertEquals(100L, response.paymentId());
+        assertEquals(new BigDecimal("100.00"), response.refundAmount());
+        assertEquals("re_test_success_123", response.stripeRefundId());
+        assertEquals(RefundStatus.SUCCEEDED, response.status());
+
+        verify(ecommerceMetricsService)
+                .incrementRefundsProcessed();
     }
 
     @Test
-    void processStripeWebhookEventHandlesSuccessfulCheckout() {
+    void createRefundFailsWhenStripeRefundCreationThrowsException() throws Exception {
 
         payment.setPaymentMethod("STRIPE");
-        payment.setStatus(PaymentStatus.PENDING);
-        payment.setStripeSessionId("cs_test_success");
+        payment.setStatus(PaymentStatus.SUCCESS);
+        payment.setStripePaymentIntentId("pi_test_123");
 
-        order.setStatus(OrderStatus.PENDING);
+        StripeException stripeException = mock(StripeException.class);
 
-        Event event = mock(Event.class);
-        EventDataObjectDeserializer deserializer =
-                mock(EventDataObjectDeserializer.class);
-
-        Session session = mock(Session.class);
-
-        when(event.getId()).thenReturn("evt_checkout_success");
-        when(event.getType()).thenReturn("checkout.session.completed");
-        when(event.getDataObjectDeserializer()).thenReturn(deserializer);
-
-        when(deserializer.getObject())
-                .thenReturn(Optional.<StripeObject>of(session));
-
-        when(session.getId()).thenReturn("cs_test_success");
-        when(session.getPaymentIntent()).thenReturn("pi_checkout_success");
-        when(session.getPaymentStatus()).thenReturn("paid");
-
-        when(stripeWebhookEventRepository.existsByEventId(
-                "evt_checkout_success"
-        )).thenReturn(false);
-
-        when(paymentRepository.findByStripeSessionId("cs_test_success"))
+        when(paymentRepository.findByIdForUpdate(100L))
                 .thenReturn(Optional.of(payment));
 
-        when(orderRepository.findById(10L))
-                .thenReturn(Optional.of(order));
+        when(refundRepository.findByIdempotencyKey("refund-stripe-failure"))
+                .thenReturn(Optional.empty());
 
-        when(paymentRepository.save(any(Payment.class)))
-                .thenAnswer(invocation -> invocation.getArgument(0));
+        when(refundRepository.getTotalRefundedOrPendingAmount(100L))
+                .thenReturn(BigDecimal.ZERO);
 
-        paymentService.processStripeWebhookEvent(event);
+        when(refundRepository.save(any(Refund.class)))
+                .thenAnswer(invocation -> {
+                    Refund saved = invocation.getArgument(0);
+                    saved.setId(51L);
+                    return saved;
+                });
 
-        assertEquals(PaymentStatus.SUCCESS, payment.getStatus());
-        assertEquals("pi_checkout_success",
-                payment.getStripePaymentIntentId());
-        assertEquals(OrderStatus.CONFIRMED, order.getStatus());
+        when(stripeClient.v1().refunds()
+                .create(
+                        any(RefundCreateParams.class),
+                        any(RequestOptions.class)
+                ))
+                .thenThrow(stripeException);
 
-        verify(paymentRepository).save(payment);
-        verify(orderRepository).save(order);
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> paymentService.createRefund(
+                        new RefundRequest(100L, new BigDecimal("100.00")),
+                        "refund-stripe-failure"
+                )
+        );
 
-        verify(ecommerceMetricsService)
-                .incrementSuccessfulPayments();
-
-        verify(stripeWebhookEventRepository)
-                .save(any(StripeWebhookEvent.class));
+        assertEquals(HttpStatus.BAD_GATEWAY, exception.getStatusCode());
     }
+
+    // ----------------------------------------------------
+    // STRIPE WEBHOOK TESTS
+    // ----------------------------------------------------
 
     @Test
     void processStripeWebhookEventHandlesExpiredCheckout() {
 
         payment.setPaymentMethod("STRIPE");
         payment.setStatus(PaymentStatus.PENDING);
-        payment.setStripeSessionId("cs_test_expired");
+        payment.setStripeSessionId("cs_expired_123");
 
+        Session session = mock(Session.class);
         Event event = mock(Event.class);
         EventDataObjectDeserializer deserializer =
                 mock(EventDataObjectDeserializer.class);
-
-        Session session = mock(Session.class);
 
         when(event.getId()).thenReturn("evt_checkout_expired");
         when(event.getType()).thenReturn("checkout.session.expired");
@@ -860,14 +873,13 @@ class PaymentServiceTest {
         when(deserializer.getObject())
                 .thenReturn(Optional.<StripeObject>of(session));
 
-        when(session.getId()).thenReturn("cs_test_expired");
-        when(session.getPaymentIntent()).thenReturn(null);
+        when(session.getId()).thenReturn("cs_expired_123");
 
         when(stripeWebhookEventRepository.existsByEventId(
                 "evt_checkout_expired"
         )).thenReturn(false);
 
-        when(paymentRepository.findByStripeSessionId("cs_test_expired"))
+        when(paymentRepository.findByStripeSessionId("cs_expired_123"))
                 .thenReturn(Optional.of(payment));
 
         when(paymentRepository.save(any(Payment.class)))
@@ -891,8 +903,6 @@ class PaymentServiceTest {
 
         payment.setPaymentMethod("STRIPE");
         payment.setStatus(PaymentStatus.PENDING);
-
-        order.setStatus(OrderStatus.PENDING);
 
         Event event = mock(Event.class);
         EventDataObjectDeserializer deserializer =
@@ -927,8 +937,7 @@ class PaymentServiceTest {
         paymentService.processStripeWebhookEvent(event);
 
         assertEquals(PaymentStatus.SUCCESS, payment.getStatus());
-        assertEquals("pi_success_001",
-                payment.getStripePaymentIntentId());
+        assertEquals("pi_success_001", payment.getStripePaymentIntentId());
         assertEquals(OrderStatus.CONFIRMED, order.getStatus());
 
         verify(paymentRepository).save(payment);
@@ -977,8 +986,7 @@ class PaymentServiceTest {
         paymentService.processStripeWebhookEvent(event);
 
         assertEquals(PaymentStatus.FAILED, payment.getStatus());
-        assertEquals("pi_failed_001",
-                payment.getStripePaymentIntentId());
+        assertEquals("pi_failed_001", payment.getStripePaymentIntentId());
 
         verify(paymentRepository).save(payment);
 

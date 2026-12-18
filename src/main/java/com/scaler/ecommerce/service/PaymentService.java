@@ -1,3 +1,4 @@
+
 package com.scaler.ecommerce.service;
 
 import com.scaler.ecommerce.dto.PaymentRequest;
@@ -150,6 +151,8 @@ public class PaymentService {
                         "Idempotency key was already used for another order");
             }
 
+            // Return an existing session for an idempotent retry.
+            // This is allowed even if the order is now confirmed.
             if (payment.getStripeSessionId() != null) {
                 try {
                     Session existingSession = stripeClient.v1()
@@ -170,18 +173,13 @@ public class PaymentService {
                             exception);
                 }
             }
+        }
 
-        } else {
-
-            payment = new Payment();
-            payment.setOrder(order);
-            payment.setAmount(order.getTotalAmount());
-            payment.setPaymentMethod("STRIPE");
-            payment.setStatus(PaymentStatus.PENDING);
-            payment.setPaymentDate(LocalDateTime.now());
-            payment.setIdempotencyKey(idempotencyKey);
-
-            payment = paymentRepository.save(payment);
+        // Only pending orders can receive a new checkout session.
+        if (order.getStatus() != OrderStatus.PENDING) {
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT,
+                    "Checkout can only be created for pending orders");
         }
 
         BigDecimal amount = order.getTotalAmount();
@@ -190,6 +188,19 @@ public class PaymentService {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Order amount must be greater than zero");
+        }
+
+        if (payment == null) {
+
+            payment = new Payment();
+            payment.setOrder(order);
+            payment.setAmount(amount);
+            payment.setPaymentMethod("STRIPE");
+            payment.setStatus(PaymentStatus.PENDING);
+            payment.setPaymentDate(LocalDateTime.now());
+            payment.setIdempotencyKey(idempotencyKey);
+
+            payment = paymentRepository.save(payment);
         }
 
         try {
@@ -303,7 +314,7 @@ public class PaymentService {
                         HttpStatus.NOT_FOUND,
                         "Payment not found"));
 
-        // Recheck idempotency after acquiring the payment lock
+        // Recheck idempotency after acquiring the payment lock.
         existingRefund = refundRepository
                 .findByIdempotencyKey(idempotencyKey)
                 .orElse(null);
@@ -764,12 +775,12 @@ public class PaymentService {
             return;
         }
 
-        // Do not downgrade a fully refunded payment
+        // Do not downgrade a fully refunded payment.
         if (oldStatus == PaymentStatus.REFUNDED) {
             return;
         }
 
-        // Do not allow a late failure event to downgrade a successful payment
+        // Do not allow a late failure event to downgrade a successful payment.
         if (oldStatus == PaymentStatus.SUCCESS
                 && newStatus == PaymentStatus.FAILED) {
             return;

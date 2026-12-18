@@ -1,3 +1,4 @@
+
 package com.scaler.ecommerce.service;
 
 import com.scaler.ecommerce.dto.OrderItemRequest;
@@ -6,6 +7,7 @@ import com.scaler.ecommerce.dto.OrderRequest;
 import com.scaler.ecommerce.dto.OrderResponse;
 import com.scaler.ecommerce.entity.*;
 import com.scaler.ecommerce.repository.OrderRepository;
+import com.scaler.ecommerce.repository.PaymentRepository;
 import com.scaler.ecommerce.repository.ProductRepository;
 import com.scaler.ecommerce.repository.UserRepository;
 
@@ -26,17 +28,20 @@ public class OrderService {
     private final OrderRepository orderRepository;
     private final ProductRepository productRepository;
     private final UserRepository userRepository;
+    private final PaymentRepository paymentRepository;
     private final EcommerceMetricsService ecommerceMetricsService;
 
     public OrderService(
             OrderRepository orderRepository,
             ProductRepository productRepository,
             UserRepository userRepository,
+            PaymentRepository paymentRepository,
             EcommerceMetricsService ecommerceMetricsService) {
 
         this.orderRepository = orderRepository;
         this.productRepository = productRepository;
         this.userRepository = userRepository;
+        this.paymentRepository = paymentRepository;
         this.ecommerceMetricsService = ecommerceMetricsService;
     }
 
@@ -59,7 +64,7 @@ public class OrderService {
         for (OrderItemRequest itemRequest : request.items()) {
 
             Product product = productRepository
-                    .findById(itemRequest.productId())
+                    .findByIdForUpdate(itemRequest.productId())
                     .orElseThrow(() -> new ResponseStatusException(
                             HttpStatus.NOT_FOUND, "Product not found"));
 
@@ -94,7 +99,7 @@ public class OrderService {
 
         Order savedOrder = orderRepository.save(order);
 
-        // Increment the metric only after the database transaction commits.
+        // Increment metric only after successful transaction commit
         TransactionSynchronizationManager.registerSynchronization(
                 new TransactionSynchronization() {
                     @Override
@@ -161,15 +166,97 @@ public class OrderService {
             Long orderId,
             OrderStatus status) {
 
-        Order order = orderRepository.findById(orderId)
+        Order order = orderRepository.findByIdForUpdate(orderId)
                 .orElseThrow(() -> new ResponseStatusException(
                         HttpStatus.NOT_FOUND, "Order not found"));
 
+        if (status == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Order status is required");
+        }
+
+        if (order.getStatus() == status) {
+            return convertToResponse(order);
+        }
+
+        validateStatusTransition(order.getStatus(), status);
+
+        if (status == OrderStatus.CANCELLED) {
+            validateCancellationPaymentStatus(order);
+            restoreInventory(order);
+        }
+
         order.setStatus(status);
 
-        Order updatedOrder = orderRepository.save(order);
+        return convertToResponse(orderRepository.save(order));
+    }
 
-        return convertToResponse(updatedOrder);
+    // Validate permitted order status transitions
+    private void validateStatusTransition(
+            OrderStatus currentStatus,
+            OrderStatus newStatus) {
+
+        boolean allowed = switch (currentStatus) {
+            case PENDING ->
+                    newStatus == OrderStatus.CONFIRMED
+                            || newStatus == OrderStatus.CANCELLED;
+
+            case CONFIRMED ->
+                    newStatus == OrderStatus.SHIPPED
+                            || newStatus == OrderStatus.CANCELLED;
+
+            case SHIPPED ->
+                    newStatus == OrderStatus.DELIVERED;
+
+            case DELIVERED, CANCELLED -> false;
+        };
+
+        if (!allowed) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Invalid order status transition: "
+                            + currentStatus + " -> " + newStatus);
+        }
+    }
+
+    // Prevent cancellation while payments are pending or not fully refunded
+    private void validateCancellationPaymentStatus(Order order) {
+
+        List<Payment> payments =
+                paymentRepository.findByOrder_Id(order.getId());
+
+        for (Payment payment : payments) {
+
+            if (payment.getStatus() == PaymentStatus.PENDING) {
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "Order cannot be cancelled while a payment is pending");
+            }
+
+            if (payment.getStatus() == PaymentStatus.SUCCESS) {
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "Order cannot be cancelled until its successful payment is fully refunded");
+            }
+        }
+    }
+
+    // Restore stock for every item in a cancelled order
+    private void restoreInventory(Order order) {
+
+        for (OrderItem item : order.getItems()) {
+
+            Product product = productRepository
+                    .findByIdForUpdate(item.getProduct().getId())
+                    .orElseThrow(() -> new ResponseStatusException(
+                            HttpStatus.NOT_FOUND,
+                            "Product not found while restoring inventory"));
+
+            product.setStockQuantity(
+                    product.getStockQuantity() + item.getQuantity());
+
+            productRepository.save(product);
+        }
     }
 
     // Convert Order entity into response DTO

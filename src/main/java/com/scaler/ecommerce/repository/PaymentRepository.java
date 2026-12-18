@@ -23,6 +23,9 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
 
     List<Payment> findByOrder_User(User user);
 
+    // Retrieve every payment attempt associated with an order
+    List<Payment> findByOrder_Id(Long orderId);
+
     List<Payment> findByPaymentMethodAndStatus(
             String paymentMethod,
             PaymentStatus status
