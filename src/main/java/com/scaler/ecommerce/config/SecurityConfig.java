@@ -57,6 +57,12 @@ public class SecurityConfig {
                         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                         .requestMatchers("/error").permitAll()
 
+                        // Actuator health check
+                        .requestMatchers(
+                                "/actuator/health",
+                                "/actuator/health/**"
+                        ).permitAll()
+
                         // Prometheus metrics
                         .requestMatchers("/actuator/prometheus").permitAll()
 
@@ -133,7 +139,6 @@ public class SecurityConfig {
                         ).hasAnyRole("CUSTOMER", "ADMIN")
 
                         // Shopping Cart APIs
-                        // Both customers and admins can access cart endpoints
                         .requestMatchers("/api/cart/**")
                         .hasAnyRole("CUSTOMER", "ADMIN")
 
